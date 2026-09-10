@@ -113,6 +113,10 @@ MAX_UNITS = _tune("MAX_UNITS", 12)           # farmer + hands; fib payroll bites
 TILES_PER_UNIT = _tune("TILES_PER_UNIT", 6.0)
 PLANTS_PER_UNIT = _tune("PLANTS_PER_UNIT", 11)  # tiles one unit can tend per day
 LAND_BUFFER = _tune("LAND_BUFFER", 800)      # stay this liquid after buying land
+# Only index 0 is live once MAX_LAND_BUYS=1 caps purchases at the first
+# extra quadrant -- indices 1-2 are dead weight now, kept for when/if
+# MAX_LAND_BUYS goes back up. Tunable so it can be re-swept on its own.
+LAND_MIN_DAYS[0] = _tune("LAND_MIN_DAYS0", LAND_MIN_DAYS[0])
 # How many of the 3 purchasable quadrants (NE, SW, SE) to actually buy.
 # Prompted by top leaderboard replays (episode 92267113, two ~$85k finishes):
 # both winners stop at 2 extra quadrants (NW+NE+SW) and leave 56-57 of ~75
@@ -126,6 +130,15 @@ LAND_BUFFER = _tune("LAND_BUFFER", 800)      # stay this liquid after buying lan
 # old land-hungry default; replicated sweeps (98% winrate, +$13.3k mean
 # margin over 128 games vs a frozen prior build) put the optimum at 1.
 MAX_LAND_BUYS = _tune("MAX_LAND_BUYS", 1)
+# Fraction of the next land purchase's reserve to actually hold back from the
+# flock. Tried loosening this (0.3-0.5) specifically to see if it would let
+# MAX_LAND_BUYS go back up to 2-3 (matching top-leaderboard land use) without
+# re-starving the flock -- it didn't: still a loss vs the MAX_LAND_BUYS=1
+# build at every fraction tried. At MAX_LAND_BUYS=1 the reserve isn't even
+# the binding constraint (MAX_ANIMALS is), so this had no effect there
+# either -- exact ties both times. 1.0 = the original full-reserve
+# behaviour; left in for whoever revisits MAX_LAND_BUYS>=2 next.
+LAND_RESERVE_FRAC = _tune("LAND_RESERVE_FRAC", 1.0)
 RESERVE_FRAC = _tune("RESERVE_FRAC", 0.45)   # hold while price < this x base
 SEED_RATION = _tune("SEED_RATION", 6)        # per-turn cap on slow, pricey seeds
 # Assignment hysteresis: multiplies a (unit, job) pair's score when that unit
@@ -138,6 +151,16 @@ SEED_RATION = _tune("SEED_RATION", 6)        # per-turn cap on slow, pricey seed
 # decaying relative value evidently costs more in missed better options than
 # it saves in avoided switching. 0.0 keeps the original greedy-every-turn
 # behaviour exactly (multiplier 1x, no-op).
+# Replace the greedy (unit, job) claim loop with optimal bipartite matching.
+# Greedy sorts every pair by value/(dist+1) and claims in order, which is
+# myopic: it can send one unit across the farm for a marginally better job and
+# strand another with a long walk that a joint solution would have avoided.
+# actions.py measures 51.5% of unit-actions as MOVE, the largest block in the
+# season, so how work is allocated is worth more than any threshold on it.
+# 0 reproduces the 728.1 build exactly. OPT_ASSIGN_CAP bounds the job columns
+# fed to the solver, by value, to keep the turn well inside actTimeout.
+OPT_ASSIGN = _tune("OPT_ASSIGN", 2)
+OPT_ASSIGN_CAP = _tune("OPT_ASSIGN_CAP", 60)
 STICKY = _tune("STICKY", 0.0)
 STICKY_RANGE = _tune("STICKY_RANGE", 2)      # steps-from-target within which STICKY applies
 # Quadrant zoning: each unit gets a "home" quadrant (a stateless function of its
@@ -184,6 +207,15 @@ CASH_FLOOR = _tune("CASH_FLOOR", 150)
 MAX_ANIMALS = _tune("MAX_ANIMALS", 10)         # hard ceiling on the flock, all species combined
 ANIMALS_PER_UNIT = _tune("ANIMALS_PER_UNIT", 2.0)  # flock-slots per crew member
 ANIMAL_UPKEEP = _tune("ANIMAL_UPKEEP", 3.0)    # tile-equivalents of crew time per animal
+# Every top-leaderboard replay checked (episode 92349280 and 4 others via
+# player カワシギ, rank #1) runs zero geese, ever -- goose only wins the
+# early value-ranking because it matures fastest (first_yield_day=4 vs
+# cow's 8, sheep's 6), grabbing crew-time and cash a cow or sheep would
+# have used better once it matured. Confirmed by removing it: replicated on
+# 2 independent seed sets (78% winrate, +$4.6-4.8k mean margin vs the
+# GOOSE-enabled build). 1 keeps goose in the species pool; the measured
+# improvement is 0.
+GOOSE_ENABLED = _tune("GOOSE_ENABLED", 0)
 
 # Fertilizer OFF by default -- built, measured, and it does not pay. FERTILIZE
 # doubles what a watering adds, for `day`..`day+2`, and draws one FERTILIZER
@@ -384,6 +416,69 @@ def step_toward(x, y, tx, ty):
 # self-play match (same callable for both seats, same process) can't cross-talk.
 # Reset at the top of a new episode so a stale key from a previous game can't
 # award an undeserved bonus.
+def _hungarian(cost):
+    """Rectangular assignment, minimising total cost. rows <= cols.
+
+    Jonker-Volgenant style shortest augmenting path, O(n^2 m). Pure stdlib --
+    the submission may not import scipy. n is the crew (<= 12) and m is capped
+    by the caller, so this stays far inside the 1000 ms actTimeout.
+
+    Returns a list `row -> col` (-1 when a row is left unassigned).
+    """
+    n = len(cost)
+    if n == 0:
+        return []
+    m = len(cost[0])
+    if m == 0:
+        return [-1] * n
+    INF = float("inf")
+    u = [0.0] * (n + 1)
+    v = [0.0] * (m + 1)
+    p = [0] * (m + 1)      # p[col] = row currently matched to col
+    way = [0] * (m + 1)
+    for i in range(1, n + 1):
+        p[0] = i
+        j0 = 0
+        minv = [INF] * (m + 1)
+        used = [False] * (m + 1)
+        while True:
+            used[j0] = True
+            i0 = p[j0]
+            delta = INF
+            j1 = 0
+            row = cost[i0 - 1]
+            for j in range(1, m + 1):
+                if used[j]:
+                    continue
+                cur = row[j - 1] - u[i0] - v[j]
+                if cur < minv[j]:
+                    minv[j] = cur
+                    way[j] = j0
+                if minv[j] < delta:
+                    delta = minv[j]
+                    j1 = j
+            if delta == INF:
+                break
+            for j in range(m + 1):
+                if used[j]:
+                    u[p[j]] += delta
+                    v[j] -= delta
+                else:
+                    minv[j] -= delta
+            j0 = j1
+            if p[j0] == 0:
+                break
+        while j0:
+            j1 = way[j0]
+            p[j0] = p[j1]
+            j0 = j1
+    out = [-1] * n
+    for j in range(1, m + 1):
+        if p[j] > 0:
+            out[p[j] - 1] = j - 1
+    return out
+
+
 _TARGETS = {}
 
 
@@ -570,7 +665,8 @@ def _decide(obs):
     # first -- this is what lets cow/sheep's higher $-per-action naturally
     # win the budget over goose without hand-coding a preference.
     new_value = {sp: animal_value(sp, day) - ANIMALS[sp]["cost"] for sp in ANIMALS}
-    species_order = sorted((sp for sp in ANIMALS if new_value[sp] > 0),
+    buyable_species = ANIMALS if GOOSE_ENABLED else (sp for sp in ANIMALS if sp != "GOOSE")
+    species_order = sorted((sp for sp in buyable_species if new_value[sp] > 0),
                             key=lambda sp: -new_value[sp])
     flock = len(animals)
     flock_by_species = {}
@@ -588,7 +684,7 @@ def _decide(obs):
     land_reserve = 0
     if (n_extra_now < min(len(LAND_PRICES), MAX_LAND_BUYS)
             and days_left >= LAND_MIN_DAYS[n_extra_now]):
-        land_reserve = LAND_PRICES[n_extra_now] + LAND_BUFFER
+        land_reserve = (LAND_PRICES[n_extra_now] + LAND_BUFFER) * LAND_RESERVE_FRAC
     spare_cash = max(0, money - CASH_FLOOR - land_reserve)
 
     # Greedily hand each species (best value first) a share of the shared
@@ -938,6 +1034,67 @@ def _decide(obs):
                 score *= 1.0 + QUAD_BONUS
             pairs.append((score, idx, j))
     pairs.sort(key=lambda p: -p[0])
+
+    if OPT_ASSIGN and free:
+        # Optimal matching over the same eligible pairs the greedy loop uses.
+        # Objective is total net value (value, quadrant-adjusted, minus the
+        # walk priced at MOVE_COST) rather than greedy's per-pair ratio, so a
+        # unit will take a worse job when that frees a much better one for
+        # somebody else. Columns are capped at OPT_ASSIGN_CAP by value to bound
+        # the solve; anything beyond that is left to the greedy pass below.
+        # OPT_ASSIGN=1 maximises total net value; =2 maximises the total of
+        # greedy's own ratio score. The distinction matters more than the
+        # optimiser: net value charges a walk once in dollars, but a unit
+        # walking `dist` tiles is committed for `dist` turns, so the ratio
+        # value/(dist+1) is value-per-turn and prices that time. Mode 2
+        # therefore isolates whether greedy's myopia costs anything, holding
+        # its objective fixed.
+        net = {}
+        for score, idx, j in pairs:
+            if OPT_ASSIGN == 2:
+                net[(idx, j)] = score
+                continue
+            job = jobs[j]
+            dist = (abs(job["x"] - positions[idx][0])
+                    + abs(job["y"] - positions[idx][1]))
+            v = job["v"]
+            if _quadrant_of(job["x"], job["y"], size) == home_quadrant[idx]:
+                v *= 1.0 + QUAD_BONUS
+            net[(idx, j)] = v - dist * MOVE_COST
+
+        cand = sorted({j for _, _, j in pairs},
+                      key=lambda j: -jobs[j]["v"])[:OPT_ASSIGN_CAP]
+        rows = sorted(free)
+        if cand and rows:
+            BIG = 1e9
+            cost = [[-net.get((idx, j), -BIG) if (idx, j) in net else BIG
+                     for j in cand] for idx in rows]
+            for r, j_col in enumerate(_hungarian(cost)):
+                if j_col < 0 or cost[r][j_col] >= BIG:
+                    continue
+                idx = rows[r]
+                if idx not in free:
+                    continue
+                job = jobs[cand[j_col]]
+                if job["key"] in claimed:
+                    continue
+                op = job["a"][0]
+                if op == "PLANT":
+                    if plant_budget <= 0:
+                        continue
+                    plant_budget -= 1
+                elif op == "BUILD_COOP":
+                    if coop_budget <= 0:
+                        continue
+                    coop_budget -= 1
+                elif op == "BUILD_PASTURE":
+                    if pasture_budget <= 0:
+                        continue
+                    pasture_budget -= 1
+                assigned[idx] = (job["x"], job["y"], job["a"])
+                assigned_key[idx] = job["key"]
+                free.discard(idx)
+                claimed.add(job["key"])
 
     for _, idx, j in pairs:
         if idx not in free:

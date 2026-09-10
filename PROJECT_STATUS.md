@@ -315,6 +315,177 @@ directly would have been wrong. The replay was the right prompt to go
 looking, but the actual fix came from tracing our own agent's cash
 trajectory, not from mimicking the leaderboard number.
 
+### ✅ Top-10 replay sweep → `GOOSE_ENABLED=0`, +$4.5k / 77% winrate (2026-08-12)
+
+Pulled the actual leaderboard (`kaggle competitions leaderboard`) and
+downloaded 5 more completed episodes belonging to the then-#1 player
+(カワシギ, 3195.1), whose opponents in those games are themselves other
+top-10 players — so one player's episode history covers several
+strategies at once. Every game showed the same pattern: **3 quadrants
+(NW+NE+SW), never the 4th; cow+sheep only, zero goose; カワシギ's own flock
+was identically 10 COW + 4 SHEEP = 14 animals in all 4 games it appeared
+in** — not incidental, a fixed target.
+
+Tried matching their numbers directly: `MAX_LAND_BUYS=2/3` with
+`MAX_ANIMALS=12-14` against the shipped build. Result was a loss or an
+**exact tie** at several combinations — the tie is the tell: with the 2nd
+quadrant's reserve active, our agent's actual achieved flock size never
+reaches the cap regardless of what the cap is set to, so different
+`MAX_ANIMALS` values produce identical outcomes. Also tried loosening
+`land_reserve` itself (new tunable `LAND_RESERVE_FRAC`, 0.3–0.7) to let a
+bigger flock and more land coexist — still lost to the shipped build at
+every fraction tried. Copying the leaderboard's numbers doesn't transfer
+to this agent's specific cash-allocation mechanics, consistent with the
+lesson from the `MAX_LAND_BUYS` work above.
+
+Traced カワシギ's own day-by-day cash/animal trajectory for comparison
+against ours (same method as the `MAX_LAND_BUYS` analysis). Two real
+differences stood out, not just numbers: (1) their flock is **perfectly
+stable** at 14 from day 12 onward, zero fluctuation, while ours visibly
+drops (11→10→10→10→7 by day 27 in one trace) — better feed logistics on
+their end; tried a bigger `FEED_DAYS` safety margin, exact tie, not the
+bottleneck. (2) **They never buy a single goose**, in any of the 5 games
+checked, while our agent still opportunistically buys geese early (goose
+matures fastest — `first_yield_day=4` vs cow's 8, sheep's 6 — so it wins
+the early value-ranking before cow/sheep mature, even though it's the
+worse species overall per Phase 8's own $-per-action analysis).
+
+Tested removing goose from the buyable species pool entirely. This one
+transferred: replicated on 2 independent seed sets (32 and 64 games,
+`--swap`), 78% winrate both times, +$4.6k to +$4.8k mean margin; 128-game
+final confirmation: 77% winrate, +$4.5k. Shipped `GOOSE_ENABLED=0`
+(default; `ANIMALS["GOOSE"]` and all its machinery stay in place, just
+excluded from the species-ranking pool). No regression elsewhere: vs
+`pass` $92,084 → $93,042; vs `v12` $87,456 → $87,995.
+
+Net effect of this session's work so far: land and animal *counts* copied
+from the leaderboard didn't help, but the leaderboard's *behavioral*
+pattern (zero goose) did, once verified against our own agent rather than
+assumed. `MAX_LAND_BUYS`/`MAX_ANIMALS` remain at 1/10 — matching the
+leaderboard's raw numbers is still not the right target for this agent.
+
+### ❌ Phase 9: panic-dump reserve — investigated, no fix shipped (2026-08-13)
+
+`NEXT_SESSION.md` flagged a real observation: when
+`shed_fill + incoming > SHED_CAP - 10`, `reserve_frac` collapses to `0.05`
+for every item, and a trace had shown melon selling at $4 against a $250
+base. The hypothesis was that dumping the *same* expensive item every
+panic turn crashes its price over time, and that biasing the collapsed
+reserve toward the cheapest items instead should fix it.
+
+Built two variants: (1) force-sell exactly enough of the cheapest items to
+cover that turn's marginal overflow, protected items keep the normal
+reserve; (2) same idea with a bigger clearance target (`need = shed_fill`)
+so it doesn't undersell turn to turn. Both benchmarked as a **net loss**
+against the shipped build (17%/11% winrate over paired-swap sets), even
+under an artificially small `SHED_CAP` (25/40, vs the real 100) built
+specifically to force panic to fire often enough to measure.
+
+Traced a losing seed (1003, `SHED_CAP=25`) turn by turn: the "protect the
+expensive item" strategy holds MELON back correctly, but MELON's *normal*
+reserve is high enough that it then almost never clears at all outside of
+panic — it just sits in the shed as dead stock, permanently eating
+capacity and forcing WHEAT/FERTILIZER into panic far more often than the
+baseline ever needed. The baseline's blanket 0.05 reserve looks wasteful
+per-unit (that's the $4-melon trace), but it actually liquidates
+everything reliably, which beats protecting an item that then never sells
+at all. Confirmed goose-analysis-era lesson generalizes here too: a
+plausible-sounding fix from a single trace still has to clear a real
+benchmark, and this one didn't. Reverted; `main.py` is unchanged from the
+`GOOSE_ENABLED=0` build (submitted, now 718.3 on the leaderboard).
+
+### ❌ Phase 10: land timing (`LAND_MIN_DAYS`/`LAND_BUFFER`) — no room found (2026-08-13)
+
+Made `LAND_MIN_DAYS[0]` tunable (`KAG_LAND_MIN_DAYS0`; only index 0 is
+live now that `MAX_LAND_BUYS=1` caps purchases at the first extra
+quadrant) and swept it 1–20, plus `LAND_BUFFER` 0–2000, against the
+`GOOSE_ENABLED=0` build as the frozen opponent. Both were completely flat
+— identical mean to the dollar across the whole range, right up to
+`LAND_BUFFER=2000` where it finally started blocking the purchase
+outright (`-$6,162`).
+
+Traced why: with `MAX_LAND_BUYS=1`, starting cash ($3,000) already covers
+the first quadrant's price + buffer ($1,000 + $800) on day 0-1, so the
+purchase happens almost immediately regardless of what either threshold
+is set to — they only bind at extremes far outside anything worth
+shipping. There's no headroom here to tune; the single land purchase
+this agent ever makes is gated by starting cash, not by these two
+parameters. `main.py` behavior is unchanged (defaults untouched); kept
+the new `LAND_MIN_DAYS0` tunable since it's free infrastructure for if
+`MAX_LAND_BUYS` ever goes back up. Not submitted — nothing to submit.
+
+### ⚠️ Phase 11: flock-gated `MAX_LAND_BUYS=2` — shipped, then reverted (2026-08-14)
+
+Revisited Phase 10's dead end with a different mechanism: instead of
+tuning the day-only land gate (no headroom, see above), added
+`FLOCK_GATE_FRAC` (`KAG_FLOCK_GATE_FRAC`, default 0.9) so the 2nd extra
+quadrant's cash reserve only activates once the flock is already at ≥90%
+of its cap — the 1st quadrant stays ungated. The idea: `land_reserve` is
+a sequential, total hold, so it only starves the flock if it competes
+with it; gating on the flock already being full means it never competes.
+
+Swept `MAX_LAND_BUYS=1` vs `2` (gate on) against a frozen opponent across
+5 independent 128-game seed sets (640 games): no reversals, ~73%
+winrate, ~+$4.3k mean margin aggregate. Shipped it (commit `8a5925b`).
+
+**It lost on the real Kaggle leaderboard.** The previous best submission
+(goose-removal build) scored 708.4; Phase 11 scored 600.0 fresh /
+settled to 680.7. Reverted (commit `18a8410`) back to `MAX_LAND_BUYS=1`;
+the reverted build later settled at 758.1 — confirming Phase 11 really
+was behind, not just unlucky timing (though see the caveat below on how
+noisy these settled numbers are).
+
+**Two things worth remembering from this:**
+1. **A frozen-single-opponent `bench.py` win does not reliably predict
+   the real leaderboard.** The real leaderboard scores against a shifting
+   field of live agents, not one frozen build — a change that beats
+   yesterday's version can still lose against the field. Treat `bench.py`
+   wins as necessary, not sufficient, before spending a submission.
+2. **Public leaderboard scores are not final at submission time** — they
+   drift as more episodes play out (Phase 11: 600.0 → 680.7; the revert:
+   708.4 → 758.1, a ~50-80 point swing on *byte-identical* code just from
+   submitting on a different day). Don't judge a submission from its
+   just-posted score, and don't over-read small score gaps between
+   submissions made hours apart.
+
+### ❌ Phase 12: crew-sizing hypothesis (idle cash, flat crew) — investigated, ruled out (2026-08-14)
+
+A fresh replay (`episode-92902587`, one of our own games, loss vs
+Mohammed Mukthar $76,356 vs $81,585) showed our crew flat at 8 hands the
+entire game despite cash climbing to $60k+ by day 27, while the opponent
+reached the real cap of 12 hands by day 9-12. Traced to `main.py:1066`:
+
+```python
+target_units = max(2, min(MAX_UNITS, int(projected_tiles / TILES_PER_UNIT) + 1))
+```
+
+Crew size is tile-gated, not cash-gated. With `MAX_LAND_BUYS=1`,
+`projected_tiles` stays ~50, capping `target_units` around 8-9 regardless
+of idle cash. Hypothesis: decouple hiring from tile count so idle crew
+capacity gets used for animal/porter work even with land capped at 1
+quadrant.
+
+Tested cheaply via the existing `TILES_PER_UNIT` tunable (lowering it
+raises `target_units` for the same land, without touching land itself) —
+swept against the `MAX_LAND_BUYS=1` frozen build:
+
+| `TILES_PER_UNIT` | mean | Δ vs baseline |
+|---|---|---|
+| baseline (6.0) | $74,266 | — |
+| 5.0 | $67,316 | **-$6,950** |
+| 4.0 / 3.0 / 2.0 | $66,269 | **-$7,997** (flat once crew hits `MAX_UNITS=12`) |
+
+Forcing extra hires without more land or animal-care work to give them is
+a clean loss — fib-scaled payroll for idle units outweighs anything they
+can do. Checked the animal angle too: `MAX_ANIMALS=10` against
+`ANIMALS_PER_UNIT=2.0` means our existing ~8-9 hands can already service
+the full flock cap (needs only ~5), so there's no animal-driven case for
+more crew either. The opponent's 12-hand crew wasn't idle-cash waste on
+its own — it was paired *with* the extra land that gave those hands
+something to do, which is the same land-purchase question Phase 11
+already tested and lost on the real leaderboard. Closed as a dead end,
+same pattern as Phase 9/10. `main.py` unchanged; not submitted.
+
 ### ✅ `OPP_SUPPLY` — pricing the supply we cannot see
 
 `crop_profit` priced a planting at `today − town_drawdown + our_pipeline`. The
@@ -435,27 +606,44 @@ KAG_PORTER_FILL=10.0 uv run bench.py --opp pass -n 48           # porter runs of
 | `QUAD_BONUS` | 2.0 | Phase 7; plateaus 2.0-5.0, 81-86% winrate vs frozen HEAD |
 | `MAX_ANIMALS` | 10 | goose+cow+sheep; optimum moved from 6→10 once `MAX_LAND_BUYS` dropped land's cash drag. 98% winrate, +$13.3k vs prior build |
 | `MAX_LAND_BUYS` | 1 | Of 3 purchasable quadrants. 0→loss (need the 1st), 2→worse than 1 (reserve for the 2nd still starves the flock), 3→old default |
+| `GOOSE_ENABLED` | 0 | Top-10 replays run zero goose; matching that measured 77% winrate, +$4.5k vs GOOSE-enabled |
 
 ---
 
 ## 5. What's still pending
 
-**Not started**
+**Nothing concretely scoped.** Phases 9-12 closed out every lead that had
+been identified up to this point:
 
-1. **Land timing.** Quadrants 3 and 4 still land around day 11 because cash is
-   tied up in melon seeds until the day-10 harvest. Reserving toward the next
-   land price is probably worth several thousand.
-2. **The panic-dump rule is mispriced.** When
-   `shed_fill + incoming > SHED_CAP - 10`, `reserve_frac` drops to 0.05 and the
-   agent sells anything at almost any price. Flock traces showed it dumping
-   melon at **$4** against a $250 base. Overflow really is discarded so the rule
-   is right in principle, but it should dump the *cheapest* items, not
-   everything. This is a latent defect that can fire without geese whenever crop
-   throughput is high — a real bug rather than an enhancement.
+- Land timing (`LAND_MIN_DAYS`/`LAND_BUFFER`) — investigated in Phase 10,
+  no headroom found (starting cash already covers the first purchase
+  almost immediately, regardless of either threshold).
+- A flock-aware variant of land timing (`FLOCK_GATE_FRAC`,
+  `MAX_LAND_BUYS=2`) — shipped in Phase 11 on a strong local-bench result,
+  but lost on the real Kaggle leaderboard and was reverted. See Phase 11's
+  writeup above for two reusable lessons: a frozen-single-opponent
+  `bench.py` win doesn't reliably predict the real leaderboard, and
+  leaderboard scores drift for a while after submitting rather than being
+  final immediately.
+- The panic-dump reserve mispricing — investigated in Phase 9. The
+  "protect expensive items" fix looked right in principle but benchmarked
+  as a net loss; the blanket 0.05 reserve, despite looking wasteful
+  per-unit, actually liquidates reliably in a way the fix didn't. No
+  change shipped.
+- Crew sizing being tile-gated rather than cash-gated — investigated in
+  Phase 12 from a fresh replay. Forcing more hires without more land or
+  animal-care work for them to do is a clean loss (fib payroll on idle
+  units). No change shipped.
+
+The honest next step is a fresh round of leaderboard-replay analysis to
+find a new hypothesis (same method that found the original
+`MAX_LAND_BUYS` fix and the zero-goose pattern) — not a queue of known
+next moves to work through.
 
 **Housekeeping**
 
-3. `debug_wrapper.py` is redundant with `actions.py`/`trace.py`; drop it whenever.
+`debug_wrapper.py` was dropped this session — it was redundant with
+`actions.py`/`trace.py`.
 
 Superseded/stale: an earlier version of this item tracked submission-lag
 between the working build and the leaderboard. As of the Phase 8 commit,
@@ -481,4 +669,3 @@ day+ to converge before it's worth quoting (skill rating, not dollars — see
 | `PROJECT_STATUS.html` | Formatted, self-contained rendering of this document | — |
 | `CODE_GUIDE.pdf` | **Code walkthrough** — every `.py` file explained, 13 pages | — |
 | `CODE_GUIDE.html` | Source for the PDF; re-render with headless Chrome | — |
-| `debug_wrapper.py` | Old ad-hoc debug script, redundant | — |
